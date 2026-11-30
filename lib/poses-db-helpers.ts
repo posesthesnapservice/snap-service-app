@@ -684,7 +684,7 @@ export async function fetchPosesCloud(forceRefresh = false): Promise<Pose[]> {
 
       const deletedIds = getDeletedPoseIds();
       const mapped: Pose[] = data
-        .filter((d: any) => !deletedIds.has(d.id) || (d.id && String(d.id).startsWith('p_')))
+        .filter((d: any) => d.status !== 'deleted' && !deletedIds.has(d.id))
         .map((d: any) => ({
           id: d.id,
           title: d.title,
@@ -699,21 +699,23 @@ export async function fetchPosesCloud(forceRefresh = false): Promise<Pose[]> {
           updated_at: d.created_at || new Date().toISOString()
         }));
 
-      // Merge cloud and local poses by ID so local poses are never lost
-      const local = getPosesDB();
-      const map = new Map<string, Pose>();
-      // Populate local poses first
-      local.forEach(p => {
-        if (!deletedIds.has(p.id) || p.id.startsWith('p_')) {
-          map.set(p.id, p);
-        }
-      });
-      // Cloud poses take priority and overwrite local with latest updates from other devices!
-      mapped.forEach(p => map.set(p.id, p));
+      // Cross-device sync: Supabase is the source of truth across desktop and mobile.
+      if (mapped.length > 0) {
+        const cloudIdSet = new Set(mapped.map(p => p.id));
+        const local = getPosesDB();
+        // Any pose that was in local storage but deleted on desktop from Supabase must be purged on mobile
+        local.forEach(p => {
+          if (!cloudIdSet.has(p.id) && String(p.id).startsWith('p_')) {
+            trackDeletedPoseId(p.id);
+          }
+        });
 
-      const merged = Array.from(map.values());
-      savePosesDB(merged, false);
-      return merged;
+        // Persist fresh active cloud poses into local storage (cleans up any deleted/broken temp files)
+        savePosesDB(mapped, false);
+        return mapped;
+      }
+
+      return getPosesDB();
     } catch {
       return getPosesDB();
     }

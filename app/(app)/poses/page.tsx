@@ -5,17 +5,15 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { getTodayShootIds, toggleTodayShoot } from '@/lib/today-shoot-helpers';
 import { getPosesDB, savePosesDB, fetchPosesCloud, subscribeToPosesChanges, invalidateCloudCache } from '@/lib/poses-db-helpers';
-import { Pose } from '@/lib/types';
+import { getCategoriesDB, fetchCategoriesCloud } from '@/lib/categories-db-helpers';
+import { Pose, Category } from '@/lib/types';
 import { getUser, canAccessPhotography } from '@/lib/auth-helpers';
-import { getSubjectColor, getEventColor } from '@/lib/constants';
-
-const SUBJECT_FILTERS = ['All', 'Bride', 'Groom', 'Couple', 'Sisters', 'Brothers', 'Old Age'];
-const EVENT_FILTERS = ['All', 'Mehndi', 'Nikah', 'Barat', 'Walima', 'Reception', 'Pre-Wedding'];
-const SHOOT_TYPE_FILTERS = ['All', 'Solo', 'Couple', 'Portrait', 'Standing', 'Sitting', 'Walking', 'Romantic', 'Creative', 'Editorial', 'Traditional'];
+import { getSubjectColor, getEventColor, EVENTS, SUBJECTS, SHOOT_TYPES } from '@/lib/constants';
 
 export default function PosesPage() {
   const router = useRouter();
   const [posesList, setPosesList] = useState<Pose[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
   const [search, setSearch] = useState('');
   const [subjectFilter, setSubjectFilter] = useState('All');
   const [eventFilter, setEventFilter] = useState('All');
@@ -82,6 +80,12 @@ export default function PosesPage() {
       return;
     }
 
+    // 0. Load categories from local storage and sync from Cloud
+    setCategories(getCategoriesDB());
+    fetchCategoriesCloud().then(c => {
+      if (c && c.length > 0) setCategories(c);
+    }).catch(() => {});
+
     // 1. Initial load from local storage
     setPosesList(getPosesDB());
     const favs = JSON.parse(localStorage.getItem('snap_favorites') || '[]');
@@ -110,6 +114,9 @@ export default function PosesPage() {
           if (cloudPoses && cloudPoses.length > 0) {
             setPosesList(cloudPoses);
           }
+        }).catch(() => {});
+        fetchCategoriesCloud().then(c => {
+          if (c && c.length > 0) setCategories(c);
         }).catch(() => {});
       }
     };
@@ -143,12 +150,93 @@ export default function PosesPage() {
     setTodayIds(updated);
   };
 
+  // Dynamic Categories from DB + Constants + Poses
+  const dynamicEventFilters = React.useMemo(() => {
+    const list: string[] = ['All'];
+    // 1. Categories DB (Admin created categories like Engagement)
+    categories.filter(c => c.type === 'event').forEach(c => {
+      if (!list.some(x => x.toLowerCase() === c.name.toLowerCase())) {
+        list.push(c.name);
+      }
+    });
+    // 2. Standard EVENTS (including Engagement)
+    EVENTS.forEach(e => {
+      if (!list.some(x => x.toLowerCase() === e.toLowerCase())) {
+        list.push(e);
+      }
+    });
+    // 3. Events from poses in memory
+    posesList.forEach(p => {
+      const pEvents = Array.isArray(p.events) ? p.events : typeof p.events === 'string' ? [p.events] : [];
+      pEvents.forEach(e => {
+        if (e && !list.some(x => x.toLowerCase() === e.toLowerCase())) {
+          list.push(e);
+        }
+      });
+    });
+    return list;
+  }, [categories, posesList]);
+
+  const dynamicSubjectFilters = React.useMemo(() => {
+    const list: string[] = ['All'];
+    categories.filter(c => c.type === 'subject').forEach(c => {
+      if (!list.some(x => x.toLowerCase() === c.name.toLowerCase())) {
+        list.push(c.name);
+      }
+    });
+    SUBJECTS.forEach(s => {
+      if (!list.some(x => x.toLowerCase() === s.toLowerCase())) {
+        list.push(s);
+      }
+    });
+    return list;
+  }, [categories]);
+
+  const dynamicShootTypeFilters = React.useMemo(() => {
+    const list: string[] = ['All'];
+    categories.filter(c => c.type === 'shoot_type').forEach(c => {
+      if (!list.some(x => x.toLowerCase() === c.name.toLowerCase())) {
+        list.push(c.name);
+      }
+    });
+    SHOOT_TYPES.forEach(st => {
+      if (!list.some(x => x.toLowerCase() === st.toLowerCase())) {
+        list.push(st);
+      }
+    });
+    return list;
+  }, [categories]);
+
   const filtered = (posesList || []).filter((p: any) => {
-    if (p.status === 'hidden') return false;
-    if (search && !p.title.toLowerCase().includes(search.toLowerCase())) return false;
-    if (subjectFilter !== 'All' && !p.subjects?.includes(subjectFilter)) return false;
-    if (eventFilter !== 'All' && !p.events?.includes(eventFilter)) return false;
-    if (shootTypeFilter !== 'All' && !p.shoot_types?.includes(shootTypeFilter)) return false;
+    if (p.status === 'hidden' || p.status === 'deleted') return false;
+    // Skip ghost or deleted poses with empty/dead images
+    if (!p.image_url || p.image_url.trim() === '') return false;
+
+    if (search) {
+      const q = search.toLowerCase();
+      const matchTitle = (p.title || '').toLowerCase().includes(q);
+      const matchInst = (p.instructions || '').toLowerCase().includes(q);
+      if (!matchTitle && !matchInst) return false;
+    }
+
+    if (subjectFilter !== 'All') {
+      const rawSubjects = Array.isArray(p.subjects) ? p.subjects : typeof p.subjects === 'string' ? [p.subjects] : [];
+      const matchSub = rawSubjects.some((s: string) => s.toLowerCase() === subjectFilter.toLowerCase());
+      if (!matchSub) return false;
+    }
+
+    if (eventFilter !== 'All') {
+      const rawEvents = Array.isArray(p.events) ? p.events : typeof p.events === 'string' ? [p.events] : [];
+      const matchEv = rawEvents.some((e: string) => e.toLowerCase() === eventFilter.toLowerCase());
+      if (!matchEv) return false;
+    }
+
+    if (shootTypeFilter !== 'All') {
+      const rawShoot = Array.isArray(p.shoot_types) ? p.shoot_types : typeof p.shoot_types === 'string' ? [p.shoot_types] : [];
+      const matchSt = rawShoot.some((st: string) => st.toLowerCase() === shootTypeFilter.toLowerCase());
+      if (!matchSt) return false;
+    }
+
     return true;
   });
 
@@ -259,7 +347,7 @@ export default function PosesPage() {
       <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
         {/* Row 1: Subject Filters */}
         <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', paddingBottom: '2px', scrollbarWidth: 'none' }}>
-          {SUBJECT_FILTERS.map(f => {
+          {dynamicSubjectFilters.map(f => {
             const isSelected = subjectFilter === f;
             const col = f !== 'All' ? getSubjectColor(f) : null;
             return (
@@ -285,9 +373,9 @@ export default function PosesPage() {
             );
           })}
         </div>
-        {/* Row 2: Event Filters */}
+        {/* Row 2: Event Filters (Dynamic + Engagement) */}
         <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', paddingBottom: '2px', scrollbarWidth: 'none' }}>
-          {EVENT_FILTERS.map(f => (
+          {dynamicEventFilters.map(f => (
             <button key={f} onClick={() => setEventFilter(f)} style={{ ...pillStyle, background: eventFilter === f ? 'linear-gradient(135deg, #D4AF37 0%, #B8960C 100%)' : '#12121a', color: eventFilter === f ? '#000' : '#888', border: eventFilter === f ? 'none' : '1px solid rgba(255,255,255,0.06)', flexShrink: 0 }}>
               {f}
             </button>
@@ -295,7 +383,7 @@ export default function PosesPage() {
         </div>
         {/* Row 3: Shoot Type Filters */}
         <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', paddingBottom: '2px', scrollbarWidth: 'none' }}>
-          {SHOOT_TYPE_FILTERS.map(f => (
+          {dynamicShootTypeFilters.map(f => (
             <button key={f} onClick={() => setShootTypeFilter(f)} style={{ ...pillStyle, background: shootTypeFilter === f ? 'linear-gradient(135deg, #D4AF37 0%, #B8960C 100%)' : '#12121a', color: shootTypeFilter === f ? '#000' : '#888', border: shootTypeFilter === f ? 'none' : '1px solid rgba(255,255,255,0.06)', flexShrink: 0 }}>
               {f}
             </button>
@@ -328,7 +416,15 @@ export default function PosesPage() {
               onClick={() => setActiveIndex(idx)}
               style={{ background: '#12121a', borderRadius: '10px', overflow: 'hidden', position: 'relative', cursor: 'pointer', aspectRatio: '3 / 4', border: '1px solid rgba(255,255,255,0.05)' }}
             >
-              <img src={pose.image_url || 'https://images.unsplash.com/photo-1583939003579-730e3918a45a?w=400'} alt={pose.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+              <img 
+                src={pose.image_url || 'https://images.unsplash.com/photo-1583939003579-730e3918a45a?w=400'} 
+                alt={pose.title} 
+                onError={(e) => {
+                  // Fallback for broken/deleted Cloudinary images
+                  (e.target as HTMLImageElement).src = 'https://images.unsplash.com/photo-1519741497674-611481863552?auto=format&fit=crop&w=600&q=80';
+                }}
+                style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
+              />
               
               {/* Today Shoot Toggle Badge */}
               <button 
@@ -422,6 +518,9 @@ export default function PosesPage() {
               <img 
                 src={filtered[activeIndex].image_url} 
                 alt={filtered[activeIndex].title} 
+                onError={(e) => {
+                  (e.target as HTMLImageElement).src = 'https://images.unsplash.com/photo-1519741497674-611481863552?auto=format&fit=crop&w=600&q=80';
+                }}
                 style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
               />
               
