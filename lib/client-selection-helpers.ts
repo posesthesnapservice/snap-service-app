@@ -317,15 +317,12 @@ export function getClientSelectionByToken(token: string): ClientSelectionSession
 // --- FETCH FROM CLOUD (SUPABASE) ---
 
 export async function fetchClientSelectionByTokenCloud(token: string): Promise<ClientSelectionSession | null> {
-  const local = getClientSelectionByToken(token);
-  if (local) return local;
-
   try {
     const { data, error } = await supabase
       .from('snap_client_selections')
       .select('*')
       .or(`token.eq.${token},id.eq.${token}`)
-      .single();
+      .maybeSingle();
 
     if (!error && data) {
       const mapped: ClientSelectionSession = {
@@ -347,14 +344,15 @@ export async function fetchClientSelectionByTokenCloud(token: string): Promise<C
       };
 
       const current = getClientSelectionsDB();
-      if (!current.some(s => s.id === mapped.id)) {
-        saveClientSelectionsDB([mapped, ...current]);
-      }
+      const filtered = current.filter(s => s.id !== mapped.id && s.token !== mapped.token);
+      saveClientSelectionsDB([mapped, ...filtered]);
       return mapped;
     }
-  } catch {}
+  } catch (e) {
+    console.warn('fetchClientSelectionByTokenCloud error:', e);
+  }
 
-  return null;
+  return getClientSelectionByToken(token);
 }
 
 // --- FETCH ALL CLOUD SESSIONS FOR ADMIN ---
@@ -390,12 +388,7 @@ export async function fetchClientSelectionsCloud(): Promise<ClientSelectionSessi
       const localMap = new Map(local.map(item => [item.id, item]));
 
       for (const c of cloudList) {
-        const existing = localMap.get(c.id);
-        if (!existing) {
-          localMap.set(c.id, c);
-        } else if (c.status === 'submitted' && existing.status !== 'submitted') {
-          localMap.set(c.id, c);
-        }
+        localMap.set(c.id, c);
       }
 
       const merged = Array.from(localMap.values());
@@ -407,7 +400,81 @@ export async function fetchClientSelectionsCloud(): Promise<ClientSelectionSessi
   return getClientSelectionsDB();
 }
 
-// --- SUBMIT CLIENT SELECTION ---
+// --- REALTIME LIVE SUBSCRIPTION FOR ADMIN ---
+
+export function subscribeToClientSelections(onUpdate: () => void): () => void {
+  try {
+    const channelName = `snap_client_sel_rt_${Date.now()}_${Math.random().toString(36).substring(7)}`;
+    const channel = supabase
+      .channel(channelName)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'snap_client_selections' },
+        () => {
+          onUpdate();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+// --- LIVE SELECTION SYNC (WHILE CLIENT PICKS POSES/REELS) ---
+
+export async function syncLiveSelectionCloud(
+  token: string, 
+  selectedPoseIds: string[], 
+  selectedReelIds: string[]
+): Promise<void> {
+  try {
+    await supabase
+      .from('snap_client_selections')
+      .update({
+        selected_pose_ids: Array.from(new Set(selectedPoseIds)),
+        selected_reel_ids: Array.from(new Set(selectedReelIds)),
+      })
+      .or(`token.eq.${token},id.eq.${token}`);
+  } catch (e) {
+    console.warn('Live selection sync notice:', e);
+  }
+}
+
+// --- SUBMIT CLIENT SELECTION (CLOUD + LOCAL) ---
+
+export async function submitClientSelectionCloud(
+  token: string, 
+  selectedPoseIds: string[], 
+  selectedReelIds: string[], 
+  clientNotes?: string
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  try {
+    const { error } = await supabase
+      .from('snap_client_selections')
+      .update({
+        selected_pose_ids: Array.from(new Set(selectedPoseIds)),
+        selected_reel_ids: Array.from(new Set(selectedReelIds)),
+        client_notes: clientNotes?.trim() || null,
+        status: 'submitted',
+        submitted_at: now,
+      })
+      .or(`token.eq.${token},id.eq.${token}`);
+
+    if (error) {
+      console.warn('Supabase submit update error:', error.message);
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.error('Submit cloud exception:', e);
+    return false;
+  }
+}
 
 export function submitClientSelection(
   token: string, 
@@ -433,19 +500,7 @@ export function submitClientSelection(
   saveClientSelectionsDB(updatedList);
 
   // Cloud sync to Supabase
-  try {
-    supabase.from('snap_client_selections').update({
-      selected_pose_ids: updatedSession.selected_pose_ids,
-      selected_reel_ids: updatedSession.selected_reel_ids,
-      client_notes: updatedSession.client_notes || null,
-      status: 'submitted',
-      submitted_at: now,
-    }).eq('id', target.id).then((res) => {
-      if (res?.error) console.info('Supabase client selection submit notice:', res.error.message);
-    });
-  } catch (e) {
-    console.warn('Supabase submit update notice:', e);
-  }
+  submitClientSelectionCloud(token, selectedPoseIds, selectedReelIds, clientNotes);
 
   return updatedSession;
 }
@@ -458,7 +513,7 @@ export function deleteClientSelectionDB(id: string): ClientSelectionSession[] {
   saveClientSelectionsDB(updated);
 
   try {
-    supabase.from('snap_client_selections').delete().eq('id', id).then((res) => {
+    supabase.from('snap_client_selections').delete().or(`id.eq.${id},token.eq.${id}`).then((res) => {
       if (res?.error) console.info('Supabase delete client selection notice:', res.error.message);
     });
   } catch {}
@@ -466,12 +521,16 @@ export function deleteClientSelectionDB(id: string): ClientSelectionSession[] {
   return updated;
 }
 
-// --- LINK GENERATION HELPERS (SELF-CONTAINED + BULLETPROOF) ---
+// --- LINK GENERATION HELPERS (CLEAN & SHORT URL) ---
 
-export function generateClientShareUrl(session: ClientSelectionSession, originUrl = ''): string {
+export function generateClientShareUrl(session: ClientSelectionSession, originUrl = '', includePayload = false): string {
   const host = originUrl || (typeof window !== 'undefined' ? window.location.origin : '');
-  const encoded = encodeSessionPayload(session);
-  return `${host}/select/${session.token}?d=${encoded}`;
+  if (includePayload) {
+    const encoded = encodeSessionPayload(session);
+    return `${host}/select/${session.token}?d=${encoded}`;
+  }
+  // Short clean URL for clients (100% reliable on WhatsApp & fast to load)
+  return `${host}/select/${session.token}`;
 }
 
 export function generateAdminImportUrl(session: ClientSelectionSession, originUrl = ''): string {

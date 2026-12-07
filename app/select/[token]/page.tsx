@@ -1,24 +1,27 @@
 'use client';
 
-import React, { useState, useEffect, use } from 'react';
+import React, { useState, useEffect, useRef, use } from 'react';
 import Link from 'next/link';
 import { 
   getClientSelectionByToken, 
   fetchClientSelectionByTokenCloud, 
   submitClientSelection,
+  submitClientSelectionCloud,
+  syncLiveSelectionCloud,
   generateWhatsAppSubmissionSummary,
   decodeSessionPayload,
   saveClientSelectionsDB,
   getClientSelectionsDB
 } from '@/lib/client-selection-helpers';
 import { getPosesDB, savePosesDB, fetchPosesCloud, getTrendingReelsDB, fetchTrendingReelsCloud, subscribeToPosesChanges } from '@/lib/poses-db-helpers';
+import { getCategoriesDB, fetchCategoriesCloud } from '@/lib/categories-db-helpers';
 import { mockPoses, mockTrendingReels } from '@/lib/mock-data';
 import { formatOptimizedVideoUrl, formatOptimizedCoverUrl } from '@/lib/cloudinary';
 import { Pose, TrendingReel, ClientSelectionSession } from '@/lib/types';
 import { SUBJECT_COLORS, getSubjectColor, getEventColor } from '@/lib/constants';
 
 const SUBJECT_FILTERS = ['All', 'Bride', 'Groom', 'Couple', 'Sisters', 'Brothers', 'Family', 'Friends'];
-const EVENT_FILTERS = ['All', 'Mehndi', 'Nikah', 'Barat', 'Walima', 'Reception', 'Mayun', 'General'];
+const EVENT_FILTERS = ['All', 'Engagement', 'Mehndi', 'Nikah', 'Barat', 'Walima', 'Reception', 'Mayun', 'General'];
 
 export default function ClientSelectionPage({ params }: { params: Promise<{ token: string }> }) {
   const resolvedParams = use(params);
@@ -54,23 +57,25 @@ export default function ClientSelectionPage({ params }: { params: Promise<{ toke
     const loadSessionData = async () => {
       let s: ClientSelectionSession | null = null;
 
-      // 1. First priority: Check URL payload '?d=' (Self-contained, cross-device instant load)
-      if (typeof window !== 'undefined') {
+      // 1. Primary priority: Check cloud Supabase DB (enables short, clean /select/[token] links)
+      try {
+        s = await fetchClientSelectionByTokenCloud(token);
+      } catch (err) {
+        console.warn('Supabase fetchClientSelection notice:', err);
+      }
+
+      // 2. Second priority: Check local device DB (e.g. if opened on Admin's own device)
+      if (!s) {
+        s = getClientSelectionByToken(token);
+      }
+
+      // 3. Third priority: Check URL payload '?d=' (legacy fallback for pre-encoded links)
+      if (!s && typeof window !== 'undefined') {
         const searchParams = new URLSearchParams(window.location.search);
         const encodedData = searchParams.get('d');
         if (encodedData) {
           s = decodeSessionPayload(encodedData);
         }
-      }
-
-      // 2. Second priority: Check local device DB
-      if (!s) {
-        s = getClientSelectionByToken(token);
-      }
-
-      // 3. Third priority: Check cloud Supabase DB
-      if (!s) {
-        s = await fetchClientSelectionByTokenCloud(token);
       }
 
       // If found, reconcile with local storage (keep previous submission if exists)
@@ -104,7 +109,6 @@ export default function ClientSelectionPage({ params }: { params: Promise<{ toke
             savePosesDB(snapshot, false);
           }
         }
-        // Default event filter to 'All' so client sees full wedding library
       }
 
       // Load poses & reels with resilient fallback
@@ -134,6 +138,9 @@ export default function ClientSelectionPage({ params }: { params: Promise<{ toke
         }
       });
 
+      // Also ensure categories are fresh from cloud
+      fetchCategoriesCloud().catch(() => {});
+
       setLoading(false);
     };
 
@@ -151,6 +158,20 @@ export default function ClientSelectionPage({ params }: { params: Promise<{ toke
     };
   }, [token]);
 
+  // Debounced Live Sync: Streams selections to admin in real time as client picks
+  const isInitialSync = useRef(true);
+  useEffect(() => {
+    if (isInitialSync.current) {
+      isInitialSync.current = false;
+      return;
+    }
+    if (!session || session.status === 'submitted') return;
+    const timer = setTimeout(() => {
+      syncLiveSelectionCloud(token, selectedPoseIds, selectedReelIds);
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [selectedPoseIds, selectedReelIds, token, session]);
+
   // Toggle pose selection
   const togglePose = (id: string) => {
     setSelectedPoseIds(prev => 
@@ -166,7 +187,7 @@ export default function ClientSelectionPage({ params }: { params: Promise<{ toke
   };
 
   // Submit client selection
-  const handleConfirmSubmit = () => {
+  const handleConfirmSubmit = async () => {
     const isReelsOnly = session?.content_mode === 'reels_only';
     const isPosesOnly = session?.content_mode === 'poses_only';
 
@@ -184,6 +205,7 @@ export default function ClientSelectionPage({ params }: { params: Promise<{ toke
     }
 
     setIsSubmitting(true);
+    await submitClientSelectionCloud(token, selectedPoseIds, selectedReelIds, clientNotes);
     let updated = submitClientSelection(token, selectedPoseIds, selectedReelIds, clientNotes);
     if (!updated && session) {
       const now = new Date().toISOString();
@@ -213,7 +235,17 @@ export default function ClientSelectionPage({ params }: { params: Promise<{ toke
     if (session?.event_type && session.event_type !== 'All') {
       list.push(session.event_type);
     }
-    const standard = ['Mehndi', 'Nikah', 'Barat', 'Walima', 'Reception', 'Mayun', 'Dholki', 'Pre-Wedding', 'Engagement', 'General'];
+    // Categories from DB
+    try {
+      const cats = getCategoriesDB().filter(c => c.type === 'event');
+      cats.forEach(c => {
+        if (!list.some(x => x.toLowerCase() === c.name.toLowerCase())) {
+          list.push(c.name);
+        }
+      });
+    } catch {}
+
+    const standard = ['Engagement', 'Mehndi', 'Nikah', 'Barat', 'Walima', 'Reception', 'Mayun', 'Dholki', 'Pre-Wedding', 'General'];
     standard.forEach(ev => {
       if (!list.some(x => x.toLowerCase() === ev.toLowerCase())) {
         list.push(ev);

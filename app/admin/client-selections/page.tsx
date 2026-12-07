@@ -11,8 +11,10 @@ import {
   generateClientShareUrl,
   fetchClientSelectionsCloud,
   decodeSubmissionPayload,
-  saveClientSelectionsDB
+  saveClientSelectionsDB,
+  subscribeToClientSelections
 } from '@/lib/client-selection-helpers';
+import { supabase } from '@/lib/supabase';
 import { getPosesDB, getTrendingReelsDB } from '@/lib/poses-db-helpers';
 import { mergeTodayShootItems } from '@/lib/today-shoot-helpers';
 import { ClientSelectionSession, Pose, TrendingReel } from '@/lib/types';
@@ -24,6 +26,7 @@ export default function AdminClientSelections() {
   const [poses, setPoses] = useState<Pose[]>([]);
   const [reels, setReels] = useState<TrendingReel[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [tableMissingNotice, setTableMissingNotice] = useState(false);
 
   // Create Modal State
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -53,6 +56,13 @@ export default function AdminClientSelections() {
     setPoses(getPosesDB());
     setReels(getTrendingReelsDB());
 
+    // Check if table exists in Supabase
+    supabase.from('snap_client_selections').select('id').limit(1).then(res => {
+      if (res.error && res.error.message.includes('schema cache')) {
+        setTableMissingNotice(true);
+      }
+    });
+
     // 1. Check if URL has ?import=... from WhatsApp
     if (typeof window !== 'undefined') {
       const searchParams = new URLSearchParams(window.location.search);
@@ -77,6 +87,19 @@ export default function AdminClientSelections() {
         setSessions(cloudItems);
       }
     });
+
+    // 3. Realtime subscription: updates admin live when client selects or submits!
+    const unsubscribe = subscribeToClientSelections(() => {
+      fetchClientSelectionsCloud().then(cloudItems => {
+        if (cloudItems && cloudItems.length > 0) {
+          setSessions(cloudItems);
+        }
+      });
+    });
+
+    return () => {
+      unsubscribe();
+    };
   }, []);
 
   const handleSyncCloud = async () => {
@@ -265,6 +288,73 @@ export default function AdminClientSelections() {
         </div>
       </div>
 
+      {/* Missing Cloud Table Banner */}
+      {tableMissingNotice && (
+        <div style={{
+          backgroundColor: 'rgba(245,158,11,0.1)',
+          border: '1px solid rgba(245,158,11,0.4)',
+          borderRadius: '12px',
+          padding: '16px 20px',
+          marginBottom: '20px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '12px'
+        }}>
+          <div>
+            <div style={{ color: '#f59e0b', fontWeight: 'bold', fontSize: '14px', marginBottom: '4px' }}>
+              ⚡ 1-Step Setup Required: Create Supabase Selection Table
+            </div>
+            <div style={{ color: '#bbb', fontSize: '12px', lineHeight: '1.4', maxWidth: '650px' }}>
+              Supabase cloud me <code>snap_client_selections</code> table banayein taake short links (<code>/select/token</code>) aur live real-time selections desktop aur mobile dono par 100% chal sakein.
+            </div>
+          </div>
+          <button
+            onClick={() => {
+              const sql = `CREATE TABLE IF NOT EXISTS public.snap_client_selections (
+  id text PRIMARY KEY,
+  token text NOT NULL UNIQUE,
+  client_name text NOT NULL,
+  client_phone text,
+  event_type text DEFAULT 'General',
+  event_date text,
+  notes_for_client text,
+  client_notes text,
+  content_mode text DEFAULT 'both',
+  selected_pose_ids text[] DEFAULT '{}'::text[],
+  selected_reel_ids text[] DEFAULT '{}'::text[],
+  status text DEFAULT 'pending',
+  expires_at timestamp with time zone,
+  created_at timestamp with time zone DEFAULT timezone('utc'::text, now()),
+  submitted_at timestamp with time zone
+);
+
+ALTER TABLE public.snap_client_selections ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Public access to snap_client_selections" ON public.snap_client_selections;
+CREATE POLICY "Public access to snap_client_selections" ON public.snap_client_selections FOR ALL USING (true) WITH CHECK (true);
+
+-- Enable Realtime for live updates to admin
+ALTER PUBLICATION supabase_realtime ADD TABLE snap_client_selections;`;
+              navigator.clipboard.writeText(sql);
+              showToast('✓ SQL copied! Paste in Supabase SQL Editor.');
+            }}
+            style={{
+              backgroundColor: '#f59e0b',
+              color: '#000',
+              border: 'none',
+              padding: '8px 16px',
+              borderRadius: '6px',
+              fontSize: '12px',
+              fontWeight: 'bold',
+              cursor: 'pointer'
+            }}
+          >
+            📋 Copy Supabase SQL
+          </button>
+        </div>
+      )}
+
       {/* Stats Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '14px', marginBottom: '24px' }}>
         <div style={{ backgroundColor: '#111118', border: '1px solid rgba(255,255,255,0.06)', borderRadius: '12px', padding: '16px' }}>
@@ -354,6 +444,11 @@ export default function AdminClientSelections() {
                       <span style={{ backgroundColor: 'rgba(239,68,68,0.15)', color: '#ef4444', border: '1px solid #ef4444', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: 'bold' }}>
                         ⏳ Expired
                       </span>
+                    ) : (s.selected_pose_ids.length > 0 || s.selected_reel_ids.length > 0) ? (
+                      <span style={{ backgroundColor: 'rgba(59,130,246,0.18)', color: '#60a5fa', border: '1px solid #3b82f6', padding: '2px 9px', borderRadius: '12px', fontSize: '11px', fontWeight: 'bold', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: '#60a5fa', boxShadow: '0 0 8px #60a5fa' }} />
+                        👀 Live Selecting ({s.content_mode === 'reels_only' ? `${s.selected_reel_ids.length} Reels` : s.content_mode === 'poses_only' ? `${s.selected_pose_ids.length} Poses` : `${s.selected_pose_ids.length} Poses, ${s.selected_reel_ids.length} Reels`})
+                      </span>
                     ) : (
                       <span style={{ backgroundColor: 'rgba(245,158,11,0.15)', color: '#f59e0b', border: '1px solid #f59e0b', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: 'bold' }}>
                         ⏳ Pending Client Selection
@@ -380,9 +475,21 @@ export default function AdminClientSelections() {
                   <button
                     onClick={() => setViewSession(s)}
                     style={{
-                      backgroundColor: isSubmitted ? 'rgba(16,185,129,0.15)' : 'rgba(255,255,255,0.06)',
-                      border: isSubmitted ? '1px solid #10b981' : '1px solid rgba(255,255,255,0.12)',
-                      color: isSubmitted ? '#10b981' : '#fff',
+                      backgroundColor: isSubmitted 
+                        ? 'rgba(16,185,129,0.15)' 
+                        : (s.selected_pose_ids.length > 0 || s.selected_reel_ids.length > 0)
+                          ? 'rgba(59,130,246,0.15)'
+                          : 'rgba(255,255,255,0.06)',
+                      border: isSubmitted 
+                        ? '1px solid #10b981' 
+                        : (s.selected_pose_ids.length > 0 || s.selected_reel_ids.length > 0)
+                          ? '1px solid #3b82f6'
+                          : '1px solid rgba(255,255,255,0.12)',
+                      color: isSubmitted 
+                        ? '#10b981' 
+                        : (s.selected_pose_ids.length > 0 || s.selected_reel_ids.length > 0)
+                          ? '#60a5fa'
+                          : '#fff',
                       padding: '8px 14px',
                       borderRadius: '8px',
                       fontSize: '12px',
@@ -390,7 +497,11 @@ export default function AdminClientSelections() {
                       cursor: 'pointer'
                     }}
                   >
-                    👁️ {isSubmitted ? `View Picks (${s.selected_pose_ids.length + s.selected_reel_ids.length})` : 'Preview'}
+                    👁️ {isSubmitted 
+                      ? `View Picks (${s.selected_pose_ids.length + s.selected_reel_ids.length})` 
+                      : (s.selected_pose_ids.length + s.selected_reel_ids.length > 0)
+                        ? `Live Picks (${s.selected_pose_ids.length + s.selected_reel_ids.length})` 
+                        : 'Preview'}
                   </button>
 
                   {/* Assign to Today's Shoot (if submitted) */}
